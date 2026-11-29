@@ -1,0 +1,148 @@
+# table-linker
+
+Automatically discover foreign-key relationships across CSV tables without declared schemas, using rule-based inference and LLM-assisted reasoning.
+
+| Foreign keys recovered | F1 score | Tables evaluated | Columns requiring LLM |
+|:---:|:---:|:---:|:---:|
+| **46 / 46** | **0.99** | **40** | **9** |
+
+Evaluated on Chinook, Northwind and Sakila.
+
+This is the problem you hit when joining exports from different systems, or public datasets that were published as separate files: which column in table A refers to rows in table B?
+
+I started this project to see how far simple rules could go in recovering relationships between CSV tables. I then added an LLM to handle cases where the values matched but the column names didn't. I was also interested in whether the model could infer these relationships without relying on its familiarity with popular sample databases.
+
+## How it works
+
+```text
+CSV tables (no schema)
+        │
+        ▼
+┌───────────────────┐
+│ 1. Profile columns│  distinct values, nulls, types; normalize "7" / "7.0" / " 7 "
+└─────────┬─────────┘
+          ▼
+┌───────────────────┐
+│ 2. Guess primary  │  first unique, non-null, key-shaped column per table
+│    keys           │
+└─────────┬─────────┘
+          ▼
+┌───────────────────┐
+│ 3. Inclusion test │  ≥95% of child values appear in candidate key
+└─────────┬─────────┘
+          ▼
+┌───────────────────┐
+│ 4. Score names    │  token overlap (customer_id ↔ customers.id, etc.)
+└─────────┬─────────┘
+          ▼
+┌───────────────────┐
+│ 5. Decide         │  name+values → accept; values only → ambiguous
+└─────────┬─────────┘
+          │ ambiguous
+          ▼
+┌───────────────────┐
+│ 6. LLM judge      │  choose among value-passing candidates, or "none"
+│    (optional)     │
+└───────────────────┘
+```
+
+1. **Profile every column.** Distinct values, nulls, average length, whether the values are integers. Values are normalized so `"7"`, `"7.0"` and `" 7 "` compare equal.
+2. **Guess each table's primary key.** The first unique, non-null, key-shaped column.
+3. **Generate candidates with an inclusion test.** A column can only reference a key if (almost) all of its values appear in that key (at least 95%, which allows for some dirty rows).
+4. **Score names.** `SupportRepId` → tokens `support rep id`; `customer_id` matches `customers.id`; `manager_staff_id` matches `staff.staff_id`. Ties go to keys that are a table's primary key and are named after their own table (`film.film_id` beats `film_category.film_id`).
+5. **Decide.**
+   - Name match + values contained → **accepted**.
+   - Values contained but the name says nothing (`ReportsTo`, `ShipVia`, but also `Quantity`, `length`) → **ambiguous**, sent to step 6.
+6. **LLM judge (optional).** For each ambiguous column, an LLM sees the column, its table's other columns, sample values and the candidate keys, and picks one or says "none". The LLM is restricted to candidates that satisfy the value-containment threshold, reducing the risk of unsupported relationship predictions.
+
+Edge cases handled: self-references (`Employee.ReportsTo → Employee.EmployeeId`), shared primary keys (`film_category.film_id → film.film_id`), empty columns and empty tables (matched by name only), and IDs with leading zeros (all CSVs are read as strings).
+
+## Evaluation
+
+Three public sample databases with **declared** foreign keys: Chinook, Northwind and Sakila (40 tables, 46 foreign keys). Each is exported to plain CSVs; the declared foreign keys are kept separately as ground truth and never shown to the linker. A prediction counts only if child table, child column, parent table and parent column all match.
+
+**Heuristics only**
+
+| Dataset | FKs | Found | False pos. | Precision | Recall | F1 |
+|---|---|---|---|---|---|---|
+| chinook | 11 | 9 | 0 | 1.00 | 0.82 | 0.90 |
+| northwind | 13 | 11 | 0 | 1.00 | 0.85 | 0.92 |
+| sakila | 22 | 22 | 1 | 0.96 | 1.00 | 0.98 |
+| **all** | 46 | 42 | 1 | **0.98** | **0.91** | **0.94** |
+
+The 4 misses are the columns whose names don't mention their target (`ReportsTo` ×2, `SupportRepId`, `ShipVia`). The one false positive, `film_text.film_id → film.film_id`, is a real relationship (film_text is a copy of film titles keyed by film_id) that Sakila doesn't declare.
+
+**Heuristics + LLM judge** (same result with GPT-4.1-mini and DeepSeek-V3 on original names, temperature 0)
+
+| Dataset | FKs | Found | False pos. | Precision | Recall | F1 |
+|---|---|---|---|---|---|---|
+| chinook | 11 | 11 | 0 | 1.00 | 1.00 | 1.00 |
+| northwind | 13 | 13 | 0 | 1.00 | 1.00 | 1.00 |
+| sakila | 22 | 22 | 1 | 0.96 | 1.00 | 0.98 |
+| **all** | 46 | 46 | 1 | **0.98** | **1.00** | **0.99** |
+
+Only 9 columns across the 40 tables needed the LLM. It recovered all 4 misses and rejected all 5 columns that passed the value test by coincidence:
+
+| Column | Decision | Model's reason (GPT-4.1-mini, shortened) |
+|---|---|---|
+| Customer.SupportRepId | → Employee.EmployeeId | the support rep is an employee |
+| Employee.ReportsTo | → Employee.EmployeeId | managerial hierarchy within the same table |
+| Employees.ReportsTo | → Employees.EmployeeID | reporting hierarchy within the same table |
+| Orders.ShipVia | → Shippers.ShipperID | the shipping company used for the order |
+| InvoiceLine.Quantity | none | a count of items, not an entity id |
+| film.release_year | none | a year, not an id |
+| film.rental_duration | none | a duration value |
+| film.length | none | film length in minutes |
+| staff.active | none | a status flag |
+
+### Does the LLM just recognize famous schemas?
+
+Chinook, Northwind and Sakila are widely used, so an LLM may have seen their schemas in training. To test this, `python run.py rename` makes a copy of every dataset where each word in every table and column name is replaced by a synonym, consistently (customer → client, employee → staff, film → movie, shipper → carrier). `Employee.ReportsTo` becomes `Staff.AnswersTo`, `Customer.SupportRepId` becomes `Client.HelpAgentId`, `Orders.ShipVia` becomes `Purchases.SendThrough`. The synonym lists were generated by GPT-4.1-mini and then checked by hand; 9 entries that changed the word's meaning (e.g. "report" read as a noun → "summary") were corrected. The final lists are in [`benchmarks/synonyms/`](benchmarks/synonyms).
+
+| Renamed data | Found | False pos. | Precision | Recall | F1 |
+|---|---|---|---|---|---|
+| Rules only | 42 / 46 | 1 | 0.98 | 0.91 | 0.94 |
+| + GPT-4.1-mini | 46 / 46 | 1 | 0.98 | 1.00 | 0.99 |
+| + DeepSeek-V3 | 45 / 46 | 1 | 0.98 | 0.98 | 0.98 |
+
+GPT-4.1-mini maintained its performance after synonym renaming, suggesting that its decisions are not solely dependent on recognising the original schema names. However, familiarity with the underlying data and table structure cannot be ruled out. DeepSeek found `Orders.ShipVia` but missed its renamed version `Purchases.SendThrough`, so for that column it may have relied partly on recognizing Northwind.
+
+## Limitations
+
+- **Famous schemas.** Partly addressed by the renaming test above, but the data values and table structure are still those of well-known databases; private datasets would be a stronger test.
+- **Small benchmark.** 46 foreign keys in 3 databases with clean, consistent IDs. Real exports have messier values (formatting differences, partial overlap) that would need fuzzier matching.
+- **Single-column keys only.** Composite keys (e.g. `(order_id, product_id)`) are not inferred.
+- **Pairwise inclusion check** compares every column to every key: fine for tens of tables, but large catalogs would need sketches (MinHash) or indexing to stay fast.
+
+## Usage
+
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+
+python run.py prepare                 # download the databases, export to CSVs + ground truth
+python run.py eval                    # heuristics only
+python run.py link data/csv/chinook   # show every inferred relationship
+
+# LLM judge: any OpenAI-compatible API
+export LLM_API_KEY=...                # your key
+export LLM_MODEL=gpt-4.1-mini         # or deepseek-chat with LLM_BASE_URL=https://api.deepseek.com
+python run.py eval --llm
+
+# renaming test (uses the saved synonym lists in benchmarks/synonyms/)
+python run.py rename
+python run.py eval --llm --data data/csv_renamed
+```
+
+Point `run.py link` at any folder of CSVs to use it on your own data.
+
+Sample databases:
+[Chinook](https://github.com/lerocha/chinook-database),
+[Northwind](https://github.com/jpwhite3/northwind-SQLite3),
+[Sakila](https://github.com/bradleygrant/sakila-sqlite3).
+
+## Tests
+
+```bash
+pytest -q
+```
